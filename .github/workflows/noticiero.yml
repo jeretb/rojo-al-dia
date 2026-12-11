@@ -1,0 +1,48 @@
+name: Rojo al Día
+on:
+  schedule:
+    - cron: '0 13 * * *' # 10:00 AM en Argentina (UTC-3)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rojo-al-dia
+  cancel-in-progress: false
+
+jobs:
+  generar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Instalar FFmpeg y fuentes
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
+      - name: Instalar dependencias
+        run: python -m pip install -r python/requirements.txt
+      - name: Buscar noticias y generar video
+        run: python python/script_generador.py --actualizar
+      - name: Guardar video y noticias
+        uses: actions/upload-artifact@v4
+        with:
+          name: rojo-al-dia-${{ github.run_id }}
+          path: |
+            python/short_output.mp4
+            python/noticias.txt
+            python/noticias.db
+            python/guion.txt
+          if-no-files-found: error
+          retention-days: 30
+      - name: Subir Short a YouTube
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          python -c "from python.script_generador import subir_a_youtube; subir_a_youtube('python/short_output.mp4')"
