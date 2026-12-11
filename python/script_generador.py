@@ -2,7 +2,10 @@ import hashlib
 import argparse, asyncio, json, re, sqlite3, subprocess, tempfile, shutil, os
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
+from difflib import SequenceMatcher
+import unicodedata
 from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 BASE = Path(__file__).resolve().parent
@@ -16,40 +19,119 @@ def run(*args):
 def fetch(url):
     import requests
     r=requests.get(url, timeout=25, headers={'User-Agent':'CAI student news project/1.0'})
-    r.raise_for_status(); return r
+    r.raise_for_status()
+    r.encoding = 'utf-8'
+    return r
+
+FUENTES = [
+    ("Club", SITE, r"/noticias/\d+_"),
+    ("TyC Sports", "https://www.tycsports.com/independiente.html", r"/independiente/[^?]+-id\d+\.html"),
+    ("Olé", "https://www.ole.com.ar/independiente", r"/[^?]+_0_[^?]+\.html"),
+    ("ESPN", "https://www.espn.com.ar/futbol/equipo/_/id/11/independiente", r"/nota/_/id/\d+/"),
+]
+HISTORIAL = BASE / 'publicadas.json'
+
+
+def normalizar(text):
+    return ' '.join(re.findall(r'\w+', unicodedata.normalize('NFKD', text.lower()).encode('ascii','ignore').decode()))
+
+
+def repetida(a, b):
+    if a['url'] == b['url']:
+        return True
+    aa, bb = normalizar(a['titulo']), normalizar(b['titulo'])
+    if SequenceMatcher(None, aa, bb).ratio() >= .76:
+        return True
+    stop = {'independiente','rojo','para','ante','sobre','como','tras','este','esta','desde','con','del','las','los','una','por','que','futbol'}
+    x = {w for w in aa.split() if len(w)>3} - stop
+    y = {w for w in bb.split() if len(w)>3} - stop
+    return len(x & y)>=3 and len(x & y)/max(1,min(len(x),len(y)))>=.75
+
+
+def fecha_articulo(soup, url):
+    for selector in ['meta[property="article:published_time"]','meta[name="date"]','meta[itemprop="datePublished"]','time[datetime]']:
+        tag = soup.select_one(selector)
+        if tag:
+            try:
+                d = datetime.fromisoformat((tag.get('content') or tag.get('datetime')).replace('Z','+00:00'))
+                return d.replace(tzinfo=d.tzinfo or ZoneInfo('America/Argentina/Buenos_Aires')).astimezone(timezone.utc)
+            except (ValueError, TypeError): pass
+    for tag in soup.select('script[type="application/ld+json"]'):
+        value = re.search(r'"datePublished"\s*:\s*"([^"]+)"',tag.get_text())
+        if value:
+            try:
+                d=datetime.fromisoformat(value.group(1).replace('Z','+00:00'))
+                return d.replace(tzinfo=d.tzinfo or ZoneInfo('America/Argentina/Buenos_Aires')).astimezone(timezone.utc)
+            except ValueError: pass
+    m = re.search(r'/noticias/(\d{10})_',url)
+    if m: return datetime.fromtimestamp(int(m.group(1)),timezone.utc)
+    return None
+
 
 def noticias_web():
-    # Extrae enlaces de artículos, no los menús ni publicidad.
     from bs4 import BeautifulSoup
-    soup=BeautifulSoup(fetch(SITE).text,'html.parser')
-    urls=list(dict.fromkeys(urljoin(SITE,a['href']) for a in soup.select('a[href]') if re.search(r'/noticias/\d+_',a['href']) and urlparse(urljoin(SITE,a['href'])).hostname==urlparse(SITE).hostname))
-    rows=[]
-    for url in urls[:12]:
+    from concurrent.futures import ThreadPoolExecutor
+    now = datetime.now(timezone.utc)
+    previous = json.loads(HISTORIAL.read_text(encoding='utf-8')) if HISTORIAL.exists() else []
+    def enlaces(fuente):
+        name, page, pattern = fuente
         try:
-            s=BeautifulSoup(fetch(url).text,'html.parser')
-            title=s.select_one('h2'); title=title.get_text(' ',strip=True) if title else ''
-            if title in ('Fútbol', 'Noticias'): continue
-            meta=s.select_one('meta[property="og:description"]'); desc=meta.get('content','') if meta else ''
-            if not desc or len(desc.split())<8:
-                p=next((p for p in s.select('p') if len(p.get_text(' ',strip=True).split())>=12),None)
-                desc=p.get_text(' ',strip=True) if p else ''
-            imgs=[urljoin(url,a.get('href') or a.get('src') or a.get('data-src') or '') for a in s.select('a[href],img[src],img[data-src]')]
-            img=next((i for i in imgs if '/img/noticias/' in i),'')
-            if not img:
-                m=s.select_one('meta[property="og:image"]'); img=urljoin(url,m.get('content','')) if m else ''
-            if not title or not desc or not img: continue
-            date=next((x.get_text(' ',strip=True) for x in s.select('h5,time') if re.search(r'\d+ de \w+ de \d{4}',x.get_text(' ',strip=True))), '')
-            # Resumen extractivo: conserva hechos y evita inventar resultados.
-            sentences=re.split(r'(?<=[.!?])\s+',desc)
-            summary=' '.join(sentences[:2]).strip()
-            if len(summary.split()) > 42:
-                summary=sentences[0].strip()
-            if not summary: continue
-            rows.append(dict(titulo=title,fecha=date,url=url,imagen=img,guion=summary))
-            if len(rows)==5: break
-        except Exception as e: print('Artículo omitido:',e)
-    if len(rows)<5: raise RuntimeError('No se encontraron cinco artículos completos; revisá la web o usá --guardadas.')
-    return rows
+            soup=BeautifulSoup(fetch(page).text,'html.parser')
+            urls=list(dict.fromkeys(urljoin(page,a['href']).split('?')[0].split('#')[0] for a in soup.select('a[href]') if re.search(pattern,a['href'])))
+            return [(name,url) for url in urls[:18] if urlparse(url).hostname and urlparse(url).hostname.endswith(urlparse(page).hostname.removeprefix('www.'))]
+        except Exception as e:
+            print(f'{name}: {e}')
+            return []
+    def articulo(item):
+        name,url=item
+        try:
+            soup=BeautifulSoup(fetch(url).text,'html.parser')
+            def meta(prop):
+                tag=soup.select_one(f'meta[property="{prop}"]')
+                return tag.get('content','').strip() if tag else ''
+            title=meta('og:title')
+            heading=soup.select_one('h1' if name!='Club' else 'h2')
+            if heading: title=heading.get_text(' ',strip=True)
+            desc=meta('og:description')
+            if not desc:
+                tag=soup.select_one('meta[name="description"]')
+                desc=tag.get('content','') if tag else ''
+            img=meta('og:image')
+            if name=='Club':
+                img=next((a.get('href') or a.get('src') for a in soup.select('a[href],img[src]') if '/img/noticias/' in (a.get('href') or a.get('src') or '')),img)
+            if not title or not desc or not img: return None
+            if name!='Club' and not re.search(r'\bindependiente\b',title+' '+desc,re.I): return None
+            if re.search(r'Independiente Rivadavia|Independiente del Valle|Independiente Medell[ií]n|Independiente Santa Fe',title,re.I) and not re.search(r'Avellaneda|Rey de Copas|el Rojo',title+' '+desc,re.I): return None
+            date=fecha_articulo(soup,url)
+            if not date or not now-timedelta(days=3)<=date<=now+timedelta(hours=2): return None
+            # Fragmento corto atribuido al medio; evita copiar el artículo completo.
+            sentences = re.split(r'(?<=[.!?])\s+', desc.strip())
+            excerpt=next((sentence for sentence in sentences if 8 <= len(sentence.split()) <= 22), '')
+            if not excerpt:
+                excerpt = title.strip().rstrip('.!?') + '.'
+                excerpt = ' '.join(excerpt.split()[:22]).rstrip(' ,;:.') + '.'
+            return dict(titulo=title,fecha=date.astimezone(ZoneInfo('America/Argentina/Buenos_Aires')).date().isoformat(),url=url,imagen=urljoin(url,img),guion=f'Según {name}, {excerpt}',published=date.isoformat())
+        except Exception as e:
+            print(f'Artículo omitido: {url}: {e}')
+            return None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        links=[item for group in pool.map(enlaces,FUENTES) for item in group]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        candidates=[r for r in pool.map(articulo,links) if r]
+    selected=[]
+    for row in sorted(candidates,key=lambda r:r['published'],reverse=True):
+        if any(repetida(row,old) for old in previous+selected): continue
+        row.pop('published')
+        selected.append(row)
+        if len(selected)==5: break
+    print(f'{len(selected)} noticias nuevas seleccionadas.')
+    return selected
+
+
+def registrar_publicacion():
+    rows=[json.loads(line) for line in (BASE/'noticias.txt').read_text(encoding='utf-8').splitlines() if line.strip()]
+    old=json.loads(HISTORIAL.read_text(encoding='utf-8')) if HISTORIAL.exists() else []
+    HISTORIAL.write_text(json.dumps(old+[{'url':r['url'],'titulo':r['titulo'],'fecha':r['fecha']} for r in rows],ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 
 def guardar(rows):
     with sqlite3.connect(BASE/'noticias.db') as db:
@@ -126,7 +208,9 @@ def generar_video(rows, voice=VOICE):
             comprobar_audio(audio)
             tracks.append((audio, duracion(audio)))
         pause = .35
-        tempo = sum(seconds for _, seconds in tracks) / (60 - pause * len(rows))
+        total = sum(seconds for _, seconds in tracks) + pause * len(rows)
+        target = 60 if len(rows) >= 4 and total >= 32 else min(60, max(15, total))
+        tempo = sum(seconds for _, seconds in tracks) / (target - pause * len(rows))
         clips = []
         for i, (row, (audio, seconds)) in enumerate(zip(rows, tracks)):
             length = seconds / tempo + pause
@@ -149,8 +233,8 @@ def generar_video(rows, voice=VOICE):
         movie = temp / 'final.mp4'
         run('ffmpeg','-v','error','-y','-f','concat','-safe','1','-i',listing,
             '-c','copy','-movflags','+faststart',movie)
-        if abs(duracion(movie)-60)>1:
-            raise RuntimeError('La duración quedó fuera del rango de 59 a 61 segundos.')
+        if abs(duracion(movie)-target)>1:
+            raise RuntimeError('La duración quedó fuera del rango previsto.')
         comprobar_audio(movie)
         dest = BASE / 'short_output.mp4'
         movie.replace(dest)
@@ -184,8 +268,8 @@ def subir_a_youtube(video_path):
 
     body = {
         "snippet": {
-            "title": f"Rojo al Día | Independiente | {datetime.now().strftime('%d/%m/%Y')} #Shorts",
-            "description": "Noticias de Independiente. Fuentes: https://clubaindependiente.com.ar/futbol #Shorts",
+            "title": f"Rojo al Día | Independiente | {datetime.now(ZoneInfo('America/Argentina/Buenos_Aires')).strftime('%d/%m/%Y')} #Shorts",
+            "description": "Noticias de Independiente. Fuentes:\n" + "\n".join(json.loads(line)["url"] for line in (BASE/"noticias.txt").read_text(encoding="utf-8").splitlines() if line.strip()) + "\n#Shorts",
             "tags": ["Shorts", "Automatizacion", "Python"],
             "categoryId": "17" # People & Blogs
         },
@@ -221,6 +305,10 @@ if __name__ == '__main__':
     args = parser.parse_args()
     if args.actualizar:
         rows = noticias_web()
+        if not rows:
+            print("Sin novedades: no se genera ni se sube otro video.")
+            (BASE/"short_output.mp4").unlink(missing_ok=True)
+            raise SystemExit(0)
     else:
         rows = [json.loads(line) for line in (BASE/'noticias.txt').read_text(encoding='utf-8').splitlines() if line.strip()]
     guardar(rows)
