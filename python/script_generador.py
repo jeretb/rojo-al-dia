@@ -190,7 +190,7 @@ def subir_a_youtube(video_path):
             "categoryId": "17" # People & Blogs
         },
         "status": {
-            "privacyStatus": "private" # Cambialo a "public" cuando confirmes que anda joya
+            "privacyStatus": "public" # Cambialo a "public" cuando confirmes que anda joya
         }
     }
 
